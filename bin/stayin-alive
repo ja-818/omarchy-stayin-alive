@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""stayin-alive: keep chosen apps running in the background on Omarchy.
+
+Apps you keep never die: closing their window hides it, the app keeps running and its
+notifications keep arriving, and only Quit stops it. Anything that focuses a hidden window
+(a notification click, the app's own key) brings it to the current workspace. Hidden windows
+live on the special workspace "stayin-alive", which nothing shows.
+
+  stayin-alive daemon            keep kept apps alive (the plugin's service runs this)
+  stayin-alive status [--follow] JSON for the bar widget: one line now, or one per change
+  stayin-alive close             for Super+W: hide a kept app's window, close anything else
+  stayin-alive show <id>         bring a kept app here (start it if it isn't running)
+  stayin-alive quit <id>         really stop a kept app; it stays stopped until shown or started
+  stayin-alive start <id>        start a stopped app, hidden
+  stayin-alive keep              keep the focused app (adds it to the list)
+  stayin-alive forget <id>       stop keeping an app; its hidden windows come back
+  stayin-alive release           bring every hidden window back
+
+Config: $XDG_CONFIG_HOME/omarchy/stayin-alive.json (an old staying-alive.json is moved here once)
+  {"apps": [{"id": "slack", "name": "Slack", "class": "^chrome-app\\.slack\\.com__client-Default$",
+             "launch": "omarchy-launch-webapp https://app.slack.com/client --profile-directory=Default"}]}
+Runtime flags: $XDG_RUNTIME_DIR/stayin-alive/ (owner-only, gone at logout).
+No network access, nothing outside these two paths is written.
+"""
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+PLUGIN_ID = "ja818.stayin-alive"
+HOME = os.path.expanduser("~")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CONFIG = os.path.join(CONFIG_HOME, "omarchy", "stayin-alive.json")
+LEGACY_CONFIG = os.path.join(CONFIG_HOME, "omarchy", "staying-alive.json")  # before the 1.0 rename
+SHELL_CONFIG = os.path.join(CONFIG_HOME, "omarchy", "shell.json")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+STATE = os.path.join(RUNTIME, "stayin-alive")
+HIDDEN_NAME = "stayin-alive"
+HIDDEN = "special:" + HIDDEN_NAME
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+LAUNCH_GRACE = 60  # seconds a launched app has to open its first window
+RELAUNCH_DELAY = 1.0  # seconds after a window closes before a dead kept app is started again
+WEBAPP_CLASS = re.compile(r"(?:chrome|chromium|brave|msedge|vivaldi|helium)-(.+?)__(.*)-([A-Za-z0-9 ]+)")
+
+
+# ---------------------------------------------------------------- hyprland
+
+def signature():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    base = os.path.join(RUNTIME, "hypr")
+    if sig and os.path.exists(os.path.join(base, sig, ".socket2.sock")):
+        return sig
+    dirs = [d for d in (os.listdir(base) if os.path.isdir(base) else [])
+            if os.path.exists(os.path.join(base, d, ".socket2.sock"))]
+    return max(dirs, key=lambda d: os.path.getmtime(os.path.join(base, d))) if dirs else None
+
+
+def hyprctl(*args):
+    env = dict(os.environ)
+    sig = signature()
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    try:
+        return subprocess.run(["hyprctl", *args], capture_output=True, text=True, env=env, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def hj(*args):
+    try:
+        return json.loads(hyprctl("-j", *args) or "null")
+    except json.JSONDecodeError:
+        return None
+
+
+def dispatch(expr):
+    hyprctl("dispatch", expr)
+
+
+def clients():
+    return hj("clients") or []
+
+
+def focused_monitor():
+    return next((m for m in (hj("monitors") or []) if m.get("focused")), None) or {}
+
+
+def lua_string(value):
+    return json.dumps(str(value))
+
+
+# ---------------------------------------------------------------- config / state
+
+def valid_app(a):
+    if not isinstance(a, dict) or not ID_RE.fullmatch(str(a.get("id", ""))):
+        return False
+    if not isinstance(a.get("class"), str) or not a["class"] or not isinstance(a.get("launch", ""), str):
+        return False
+    try:
+        re.compile(a["class"])
+    except re.error:
+        return False
+    return True
+
+
+def migrate_config():
+    """The list used to live in staying-alive.json; move it to its new name once."""
+    if not os.path.exists(CONFIG) and os.path.isfile(LEGACY_CONFIG):
+        try:
+            os.replace(LEGACY_CONFIG, CONFIG)
+        except OSError:
+            pass
+
+
+def load_apps(path=None):
+    if path is None:
+        migrate_config()
+    try:
+        with open(path or CONFIG) as f:
+            apps = json.load(f).get("apps", [])
+    except (OSError, ValueError, AttributeError):
+        apps = []
+    return [a for a in apps if valid_app(a)] if isinstance(apps, list) else []
+
+
+def save_apps(apps):
+    migrate_config()
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"apps": apps}, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONFIG)
+
+
+def state_dir():
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    return STATE
+
+
+def flag(name, app_id):
+    return os.path.join(STATE, f"{name}-{app_id}")
+
+
+def set_flag(name, app_id, on=True, value=""):
+    state_dir()
+    path = flag(name, app_id)
+    if on:
+        with open(path, "w") as f:
+            f.write(value)
+    else:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def has_flag(name, app_id):
+    return os.path.exists(flag(name, app_id))
+
+
+def launching(app_id):
+    """'hide' or 'show' while an app we started has yet to open its window, else ''."""
+    path = flag("launching", app_id)
+    try:
+        if time.time() - os.path.getmtime(path) > LAUNCH_GRACE:
+            os.remove(path)
+            return ""
+        with open(path) as f:
+            return f.read().strip() or "hide"
+    except OSError:
+        return ""
+
+
+def app_for_class(apps, cls):
+    return next((a for a in apps if re.search(a["class"], cls or "")), None)
+
+
+def windows_of(app, cl=None):
+    return [c for c in (cl if cl is not None else clients()) if re.search(app["class"], c.get("class", ""))]
+
+
+def find_app(app_id):
+    return next((a for a in load_apps() if a["id"] == app_id), None)
+
+
+# ---------------------------------------------------------------- actions
+
+def launch(app):
+    if not app.get("launch"):
+        return
+    subprocess.Popen(["sh", "-c", app["launch"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, cwd=HOME)
+
+
+def hide(address):
+    dispatch(f"hl.dsp.window.move({{ workspace = {lua_string(HIDDEN)}, follow = false, "
+             f"window = {lua_string('address:' + address)} }})")
+
+
+def bring(address, focus=True):
+    mon = focused_monitor()
+    ws = mon.get("activeWorkspace", {}).get("id")
+    if ws is None:
+        return
+    dispatch(f"hl.dsp.window.move({{ workspace = {lua_string(ws)}, follow = false, "
+             f"window = {lua_string('address:' + address)} }})")
+    if mon.get("specialWorkspace", {}).get("name") == HIDDEN:
+        dispatch(f"hl.dsp.workspace.toggle_special({lua_string(HIDDEN_NAME)})")
+    if focus:
+        dispatch(f"hl.dsp.focus({{ window = {lua_string('address:' + address)} }})")
+
+
+def start_hidden(app):
+    """Launch a kept app; the daemon parks its first window out of sight when it opens."""
+    set_flag("quit", app["id"], False)
+    set_flag("launching", app["id"], value="hide")
+    launch(app)
+
+
+def hide_new_windows(apps, cl):
+    """Hide the windows of apps we launched hidden, as soon as they appear."""
+    for app in apps:
+        if launching(app["id"]) != "hide":
+            continue
+        wins = windows_of(app, cl)
+        for w in wins:
+            if w.get("workspace", {}).get("name") != HIDDEN:
+                hide(w["address"])
+        if wins:
+            set_flag("launching", app["id"], False)
+
+
+def cmd_close():
+    win = hj("activewindow") or {}
+    if not win.get("address"):
+        return 0
+    # With the plugin turned off nothing would bring a hidden window back, so close it as usual.
+    app = app_for_class(load_apps(), win.get("class")) if plugin_enabled() else None
+    if app:
+        hide(win["address"])
+        ws = win.get("workspace", {})
+        if isinstance(ws.get("id"), int) and ws["id"] > 0:
+            dispatch(f"hl.dsp.focus({{ workspace = {lua_string(ws['id'])} }})")
+    else:
+        dispatch("hl.dsp.window.close()")
+    return 0
+
+
+def cmd_show(app_id):
+    app = find_app(app_id)
+    if not app:
+        return 1
+    set_flag("quit", app_id, False)
+    wins = windows_of(app)
+    if wins:
+        hidden = [w for w in wins if w.get("workspace", {}).get("name") == HIDDEN]
+        bring((hidden or wins)[0]["address"])
+        return 0
+    before = {c["address"] for c in clients()}
+    set_flag("launching", app_id, value="show")
+    launch(app)
+    for _ in range(LAUNCH_GRACE * 2):
+        time.sleep(0.5)
+        new = [c for c in windows_of(app) if c["address"] not in before]
+        if new:
+            bring(new[0]["address"])
+            break
+    set_flag("launching", app_id, False)
+    return 0
+
+
+def cmd_quit(app_id):
+    app = find_app(app_id)
+    if not app:
+        return 1
+    set_flag("quit", app_id)
+    set_flag("launching", app_id, False)
+    for w in windows_of(app):
+        dispatch(f"hl.dsp.window.close({{ window = {lua_string('address:' + w['address'])} }})")
+    return 0
+
+
+def cmd_start(app_id):
+    app = find_app(app_id)
+    if not app:
+        return 1
+    set_flag("quit", app_id, False)
+    if not windows_of(app) and not launching(app_id):
+        start_hidden(app)
+    return 0
+
+
+def desktop_entries():
+    dirs = [os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")]
+    dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    seen = set()
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, "applications", "*.desktop"))):
+            base = os.path.basename(path)
+            if base in seen:
+                continue
+            seen.add(base)
+            entry = {"file": base[:-8]}
+            try:
+                with open(path, errors="replace") as f:
+                    section = ""
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("["):
+                            section = line
+                        elif section == "[Desktop Entry]" and "=" in line:
+                            k, _, v = line.partition("=")
+                            entry.setdefault(k.strip(), v.strip())
+            except OSError:
+                continue
+            yield entry
+
+
+def strip_field_codes(exec_line):
+    return re.sub(r"\s*%[fFuUdDnNickvm]", "", exec_line).strip()
+
+
+def describe_window(win, entries=None):
+    """Work out a name and a launch command for a window, for `keep`."""
+    cls = win.get("class", "") or ""
+    entries = list(desktop_entries()) if entries is None else entries
+    m = WEBAPP_CLASS.fullmatch(cls)
+    if m:
+        host, path, profile = m.group(1), m.group(2).replace("_", "/"), m.group(3)
+        url = f"https://{host}/{path}"
+        launch_cmd = f"omarchy-launch-webapp {shlex.quote(url)} --profile-directory={shlex.quote(profile)}"
+        name = ""
+        for e in entries:
+            if host in e.get("Exec", "") and "omarchy-launch-webapp" in e.get("Exec", ""):
+                name = e.get("Name", "")
+                break
+        if not name:
+            parts = [p for p in host.split(".") if p not in ("www", "app", "web", "com", "org", "net", "io")]
+            name = (parts[0] if parts else host).capitalize()
+        if profile != "Default":
+            name = f"{name} ({profile})"
+        return name, launch_cmd
+    low = cls.lower()
+    for e in entries:
+        if e.get("Exec") and (e.get("StartupWMClass", "").lower() == low or e["file"].lower() == low):
+            return e.get("Name") or cls, strip_field_codes(e["Exec"])
+    try:
+        with open(f"/proc/{int(win.get('pid'))}/cmdline", "rb") as f:
+            argv = [p.decode(errors="replace") for p in f.read().split(b"\0") if p]
+    except (OSError, TypeError, ValueError):
+        argv = []
+    # Titles carry documents, paths and counts; the class names the app.
+    short = cls.rsplit(".", 1)[-1] if re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+){2,}", cls) else cls
+    name = short[:1].upper() + short[1:]
+    return name, " ".join(shlex.quote(p) for p in argv)
+
+
+def make_id(name, apps):
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30].strip("-") or "app"
+    app_id, n = base, 2
+    while any(a["id"] == app_id for a in apps):
+        app_id = f"{base}-{n}"
+        n += 1
+    return app_id
+
+
+def cmd_keep():
+    win = hj("activewindow") or {}
+    cls = win.get("class", "")
+    if not cls:
+        return 1
+    apps = load_apps()
+    if app_for_class(apps, cls):
+        return 0
+    name, launch_cmd = describe_window(win)
+    if not launch_cmd:
+        return 1
+    name = re.sub(r"[\x00-\x1f\x7f<>]", "", name)[:40] or cls[:40]
+    apps.append({"id": make_id(name, apps), "name": name, "class": "^" + re.escape(cls) + "$",
+                 "launch": launch_cmd})
+    save_apps(apps)
+    return 0
+
+
+def cmd_forget(app_id):
+    apps = load_apps()
+    app = next((a for a in apps if a["id"] == app_id), None)
+    if not app:
+        return 1
+    save_apps([a for a in apps if a["id"] != app_id])
+    for name in ("quit", "launching"):
+        set_flag(name, app_id, False)
+    for w in windows_of(app):
+        if w.get("workspace", {}).get("name") == HIDDEN:
+            bring(w["address"], focus=False)
+    return 0
+
+
+def cmd_release():
+    for w in clients():
+        if w.get("workspace", {}).get("name") == HIDDEN:
+            bring(w["address"], focus=False)
+    return 0
+
+
+def plugin_enabled():
+    try:
+        with open(SHELL_CONFIG) as f:
+            return json.dumps(PLUGIN_ID) in f.read()
+    except OSError:
+        return True
+
+
+def cmd_release_if_disabled():
+    """Run by the plugin as it unloads: if that was the plugin being turned off or removed (not
+    a reload or a shell restart), hidden windows come back so nothing stays out of reach."""
+    time.sleep(3)
+    if plugin_enabled() or not signature():
+        return 0
+    return cmd_release()
+
+
+def status():
+    apps = load_apps()
+    cl = clients()
+    out = []
+    for a in apps:
+        wins = windows_of(a, cl)
+        if has_flag("quit", a["id"]):
+            state = "quit"
+        elif wins:
+            state = "running"
+        else:
+            state = "starting"
+        out.append({"id": a["id"], "name": a.get("name") or a["id"], "state": state,
+                    "hidden": bool(wins) and all(w.get("workspace", {}).get("name") == HIDDEN for w in wins)})
+    return {"apps": out}
+
+
+def mtimes():
+    out = []
+    for p in (CONFIG, STATE):
+        try:
+            out.append(os.stat(p).st_mtime_ns)
+        except OSError:
+            out.append(0)
+    return out
+
+
+def connect_events():
+    sig = signature()
+    if not sig:
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(os.path.join(RUNTIME, "hypr", sig, ".socket2.sock"))
+    except OSError:
+        sock.close()
+        return None
+    return sock
+
+
+class Events:
+    """Hyprland's event socket, reconnected when it drops."""
+
+    def __init__(self):
+        self.sock = None
+        self.buf = b""
+
+    def wait(self, timeout):
+        """Events that arrive within `timeout` seconds, as (name, data) pairs."""
+        if self.sock is None:
+            self.sock = connect_events()
+            self.buf = b""
+            if self.sock is None:
+                time.sleep(min(timeout, 2))
+                return []
+        try:
+            ready, _, _ = select.select([self.sock], [], [], max(0, timeout))
+            if not ready:
+                return []
+            chunk = self.sock.recv(65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.sock.close()
+            self.sock = None
+            return []
+        self.buf += chunk
+        *lines, self.buf = self.buf.split(b"\n")
+        return [tuple(raw.decode(errors="replace").partition(">>")[::2]) for raw in lines]
+
+
+WINDOW_EVENTS = {"openwindow", "closewindow", "movewindow", "movewindowv2"}
+
+
+def cmd_status(follow):
+    last = None
+    events = Events() if follow else None
+    seen = None
+    while True:
+        s = json.dumps(status(), separators=(",", ":"))
+        if s != last:
+            print(s, flush=True)
+            last = s
+        if not follow:
+            return 0
+        seen = mtimes()
+        while True:
+            got = events.wait(2.0)
+            if any(name in WINDOW_EVENTS for name, _ in got) or mtimes() != seen:
+                time.sleep(0.15)  # let a burst of events settle
+                break
+
+
+# ---------------------------------------------------------------- daemon
+
+def die_with_parent():
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+def relaunch_dead(apps, cl):
+    for app in apps:
+        if has_flag("quit", app["id"]) or launching(app["id"]) or not app.get("launch"):
+            continue
+        if not windows_of(app, cl):
+            start_hidden(app)
+
+
+def bring_from_hidden():
+    """Something focused a hidden window (a notification click, the app's key): bring it here."""
+    for _ in range(10):
+        win = hj("activewindow") or {}
+        if win.get("workspace", {}).get("name") == HIDDEN and win.get("address"):
+            bring(win["address"])
+            return
+        time.sleep(0.03)
+    mon = focused_monitor()
+    if mon.get("specialWorkspace", {}).get("name") == HIDDEN:
+        dispatch(f"hl.dsp.workspace.toggle_special({lua_string(HIDDEN_NAME)})")
+
+
+def daemon():
+    me = os.path.realpath(__file__)
+    parent = os.getppid()
+    die_with_parent()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    lock = open(os.path.join(state_dir(), "daemon.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # one daemon; a replacement waits for the old one to go
+    events = Events()
+    events.sock = connect_events()  # listen before launching, so their windows' arrival is heard
+
+    # At login (and whenever the daemon comes back), start every kept app that isn't running.
+    relaunch_dead(load_apps(), clients())
+    check_at = time.time() + 2
+    while True:
+        if os.getppid() != parent or not os.path.exists(me):
+            return 0
+        got = events.wait(max(0.05, min(2.0, check_at - time.time())) if check_at else 2.0)
+        for name, data in got:
+            if name == "openwindow":
+                hide_new_windows(load_apps(), clients())
+            elif name == "closewindow":
+                check_at = time.time() + RELAUNCH_DELAY
+            elif name == "activespecial" and data.split(",")[0] == HIDDEN:
+                bring_from_hidden()
+        if check_at and time.time() >= check_at:
+            apps, cl = load_apps(), clients()
+            hide_new_windows(apps, cl)
+            relaunch_dead(apps, cl)
+            check_at = time.time() + 2 if any(launching(a["id"]) == "hide" for a in apps) else 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    arg = argv[2] if len(argv) > 2 else ""
+    if cmd == "daemon":
+        return daemon()
+    if cmd == "status":
+        return cmd_status(arg == "--follow")
+    if cmd == "close":
+        return cmd_close()
+    if cmd in ("show", "quit", "start", "forget"):
+        if not ID_RE.fullmatch(arg):
+            return 2
+        return {"show": cmd_show, "quit": cmd_quit, "start": cmd_start, "forget": cmd_forget}[cmd](arg)
+    if cmd == "keep":
+        return cmd_keep()
+    if cmd == "release":
+        return cmd_release()
+    if cmd == "release-if-disabled":
+        return cmd_release_if_disabled()
+    print(__doc__)
+    return 0 if cmd in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv) or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)

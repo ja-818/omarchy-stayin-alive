@@ -1,0 +1,15 @@
+#!/bin/bash
+# Render preview.png: the plugin's popup drawn offscreen with Omarchy's own UI kit and your
+# current theme. Nothing appears on screen and nothing outside a temporary directory is written.
+#   tools/render-preview [output.png]
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(realpath -m "${1:-$here/../preview.png}")
+shell_dir="${OMARCHY_PATH:-/usr/share/omarchy}/shell"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp "$here/preview/shell.qml" "$work/"
+ln -s "$shell_dir/Ui" "$work/Ui"
+ln -s "$shell_dir/Commons" "$work/Commons"
+OUT="$out" QT_QPA_PLATFORM=offscreen timeout 30 quickshell -p "$work" >/dev/null 2>&1 || true
+[[ -s $out ]] && echo "Wrote $out" || { echo "render-preview: nothing rendered" >&2; exit 1; }

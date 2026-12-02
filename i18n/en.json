@@ -1,0 +1,12 @@
+{
+  "title": "Stayin' Alive",
+  "tooltip.kept": "Stayin' alive: %1",
+  "explain": "These keep running after you close them, so you still get their notifications. Quit stops one for real.",
+  "empty": "Nothing kept yet. Open an app, then come back here and keep it: closing it will hide it instead of quitting.",
+  "row.quit": "%1 (quit)",
+  "show": "Show",
+  "quit": "Quit",
+  "start": "Start",
+  "forget": "Stop keeping %1",
+  "keep": "Keep the app I was just using"
+}

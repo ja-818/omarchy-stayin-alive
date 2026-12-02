@@ -1,0 +1,12 @@
+{
+  "title": "Stayin' Alive",
+  "tooltip.kept": "Siguen vivas: %1",
+  "explain": "Siguen abiertas aunque las cierres, así te siguen llegando sus notificaciones. Salir las cierra de verdad.",
+  "empty": "Todavía no hay ninguna. Abre una app, vuelve aquí y mantenla: al cerrarla se ocultará en vez de salir.",
+  "row.quit": "%1 (cerrada)",
+  "show": "Mostrar",
+  "quit": "Salir",
+  "start": "Iniciar",
+  "forget": "Dejar de mantener %1",
+  "keep": "Mantener la app que estaba usando"
+}

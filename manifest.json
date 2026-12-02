@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "ja818.stayin-alive",
+  "name": "Stayin' Alive",
+  "version": "1.0.0",
+  "author": "Julian Arango",
+  "license": "MIT",
+  "description": "Apps you keep never die: closing their window hides it, so they keep running and their notifications keep arriving.",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Stayin' Alive",
+    "description": "Apps kept running in the background: show, quit, start, or stop keeping them.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "tray"
+  }
+}
