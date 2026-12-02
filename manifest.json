@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ja818.stayin-alive",
   "name": "Stayin' Alive",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "Julian Arango",
   "license": "MIT",
   "description": "Apps you keep never die: closing their window hides it, so they keep running and their notifications keep arriving.",

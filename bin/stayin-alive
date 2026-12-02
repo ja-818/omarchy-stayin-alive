@@ -578,11 +578,17 @@ def die_with_parent():
 
 
 def relaunch_dead(apps, cl):
+    # One at a time: the next waits until the last one's window is open. Web apps share one browser, and
+    # several started in the same instant (as at login) can each win its single-instance lock, leaving two
+    # browsers on one profile, the second without the profile's sign-ins.
+    if any(launching(app["id"]) for app in apps):
+        return
     for app in apps:
-        if has_flag("quit", app["id"]) or launching(app["id"]) or not app.get("launch"):
+        if has_flag("quit", app["id"]) or not app.get("launch"):
             continue
         if not windows_of(app, cl):
             start_hidden(app)
+            return
 
 
 def bring_from_hidden():

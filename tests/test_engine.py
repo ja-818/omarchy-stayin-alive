@@ -226,11 +226,33 @@ class EngineTest(unittest.TestCase):
         launched = []
         self.sa.launch = lambda app: launched.append(app["id"])
         apps = [{"id": i, "class": f"^{i}$", "launch": i} for i in ("run", "quit", "busy", "dead")]
+        running = [{"address": "0x1", "class": "run", "workspace": {"name": "1"}}]
         self.sa.set_flag("quit", "quit")
         self.sa.set_flag("launching", "busy", value="hide")
-        self.sa.relaunch_dead(apps, [{"address": "0x1", "class": "run", "workspace": {"name": "1"}}])
+        self.sa.relaunch_dead(apps, running)
+        self.assertEqual(launched, [], "waits while another app is still opening")
+        self.sa.set_flag("launching", "busy", False)
+        running.append({"address": "0x2", "class": "busy", "workspace": {"name": "special:stayin-alive"}})
+        self.sa.relaunch_dead(apps, running)
         self.assertEqual(launched, ["dead"])
         self.assertEqual(self.sa.launching("dead"), "hide")
+
+    def test_relaunch_starts_one_app_at_a_time(self):
+        # Web apps started together race the browser's single-instance lock (two browsers on one profile).
+        launched = []
+        self.sa.launch = lambda app: launched.append(app["id"])
+        apps = [{"id": i, "class": f"^{i}$", "launch": i} for i in ("slack", "gmail", "calendar")]
+        running = []
+        for expected in ("slack", "gmail", "calendar"):
+            self.sa.relaunch_dead(apps, running)
+            self.assertEqual(launched[-1], expected)
+            self.sa.relaunch_dead(apps, running)  # its window isn't open yet: nothing more starts
+            self.assertEqual(launched.count(expected), 1)
+            self.assertEqual(len(launched), len(running) + 1)
+            self.sa.set_flag("launching", expected, False)  # what hide_new_windows does when it opens
+            running.append({"address": f"0x{len(running)}", "class": expected, "workspace": {"name": "1"}})
+        self.sa.relaunch_dead(apps, running)
+        self.assertEqual(launched, ["slack", "gmail", "calendar"])
 
     def test_plugin_enabled_reads_shell_json(self):
         Path(self.sa.SHELL_CONFIG).parent.mkdir(parents=True, exist_ok=True)
