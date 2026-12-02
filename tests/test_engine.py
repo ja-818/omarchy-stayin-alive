@@ -239,6 +239,36 @@ class EngineTest(unittest.TestCase):
         Path(self.sa.SHELL_CONFIG).write_text('{"bar": {"layout": {"tray": []}}}')
         self.assertFalse(self.sa.plugin_enabled())
 
+    def close_with_focus_moving(self, kept, enabled=True):
+        """Run `close` while focus moves to another window right after the first read."""
+        reads = iter([{"address": "0xaaa", "class": "first", "workspace": {"id": 3, "name": "3"}}])
+        self.sa.hj = lambda *args: next(reads, {"address": "0xbbb", "class": "second"})
+        self.sa.save_apps([{"id": "first", "class": "^first$", "launch": "first"}] if kept else [])
+        self.sa.plugin_enabled = lambda: enabled
+        self.assertEqual(self.sa.cmd_close(), 0)
+        return self.dispatched
+
+    def test_close_closes_the_window_it_read(self):
+        sent = self.close_with_focus_moving(kept=False)
+        self.assertEqual(sent, ['hl.dsp.window.close({ window = "address:0xaaa" })'])
+
+    def test_close_hides_the_kept_window_it_read(self):
+        sent = self.close_with_focus_moving(kept=True)
+        self.assertEqual(sent[0], 'hl.dsp.window.move({ workspace = "special:stayin-alive", follow = false, '
+                                  'window = "address:0xaaa" })')
+        self.assertTrue(all("0xbbb" not in d for d in sent))
+        self.assertFalse(any("window.close" in d for d in sent))
+
+    def test_close_with_plugin_off_closes_the_window_it_read(self):
+        sent = self.close_with_focus_moving(kept=True, enabled=False)
+        self.assertEqual(sent, ['hl.dsp.window.close({ window = "address:0xaaa" })'])
+
+    def test_close_ignores_a_missing_or_odd_address(self):
+        for win in ({}, {"address": ""}, {"address": 'x" }) os.exit() --'}, {"address": None}):
+            self.sa.hj = lambda *args, w=win: w
+            self.assertEqual(self.sa.cmd_close(), 0)
+        self.assertEqual(self.dispatched, [])
+
     def test_lua_strings_are_quoted(self):
         self.sa.hide('0x1" }) os.execute("x')
         self.assertIn(r'"address:0x1\" }) os.execute(\"x"', self.dispatched[0])

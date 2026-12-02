@@ -275,19 +275,26 @@ def hide_new_windows(apps, cl):
             set_flag("launching", app["id"], False)
 
 
+def close_window(address):
+    dispatch(f"hl.dsp.window.close({{ window = {lua_string('address:' + address)} }})")
+
+
 def cmd_close():
+    """Super+W: hide the focused window if its app is kept, else close it. Both act on the window
+    read here, by its address, so a focus change in between can't hide or close another one."""
     win = hj("activewindow") or {}
-    if not win.get("address"):
+    address = win.get("address")
+    if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", address):
         return 0
     # With the plugin turned off nothing would bring a hidden window back, so close it as usual.
     app = app_for_class(load_apps(), win.get("class")) if plugin_enabled() else None
     if app:
-        hide(win["address"])
+        hide(address)
         ws = win.get("workspace", {})
         if isinstance(ws.get("id"), int) and ws["id"] > 0:
             dispatch(f"hl.dsp.focus({{ workspace = {lua_string(ws['id'])} }})")
     else:
-        dispatch("hl.dsp.window.close()")
+        close_window(address)
     return 0
 
 
@@ -321,7 +328,7 @@ def cmd_quit(app_id):
     set_flag("quit", app_id)
     set_flag("launching", app_id, False)
     for w in windows_of(app):
-        dispatch(f"hl.dsp.window.close({{ window = {lua_string('address:' + w['address'])} }})")
+        close_window(w["address"])
     return 0
 
 
