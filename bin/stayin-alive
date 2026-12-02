@@ -12,11 +12,11 @@ live on the special workspace "stayin-alive", which nothing shows.
   stayin-alive show <id>         bring a kept app here (start it if it isn't running)
   stayin-alive quit <id>         really stop a kept app; it stays stopped until shown or started
   stayin-alive start <id>        start a stopped app, hidden
-  stayin-alive keep              keep the focused app (adds it to the list)
+  stayin-alive keep              keep the focused app (one with no desktop entry is added by hand)
   stayin-alive forget <id>       stop keeping an app; its hidden windows come back
   stayin-alive release           bring every hidden window back
 
-Config: $XDG_CONFIG_HOME/omarchy/stayin-alive.json (an old staying-alive.json is moved here once)
+Config: $XDG_CONFIG_HOME/omarchy/stayin-alive.json, owner-only (an old staying-alive.json is moved here once)
   {"apps": [{"id": "slack", "name": "Slack", "class": "^chrome-app\\.slack\\.com__client-Default$",
              "launch": "omarchy-launch-webapp https://app.slack.com/client --profile-directory=Default"}]}
 Runtime flags: $XDG_RUNTIME_DIR/stayin-alive/ (owner-only, gone at logout).
@@ -34,6 +34,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 PLUGIN_ID = "ja818.stayin-alive"
@@ -112,11 +113,36 @@ def valid_app(a):
     return True
 
 
+def private_dir(path):
+    """Create a missing directory, and any missing parent, owner-only. One that exists is left as it is."""
+    missing = []
+    while path and not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for d in reversed(missing):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+
+
+def tighten(path=None):
+    """The list is owner-only: take group and other access off one an older version left open."""
+    path = path or CONFIG
+    try:
+        mode = os.stat(path).st_mode & 0o777
+        if mode & 0o077:
+            os.chmod(path, mode & 0o700)
+    except OSError:
+        pass
+
+
 def migrate_config():
     """The list used to live in staying-alive.json; move it to its new name once."""
     if not os.path.exists(CONFIG) and os.path.isfile(LEGACY_CONFIG):
         try:
             os.replace(LEGACY_CONFIG, CONFIG)
+            tighten()
         except OSError:
             pass
 
@@ -133,13 +159,22 @@ def load_apps(path=None):
 
 
 def save_apps(apps):
+    """Write the list atomically, owner-only from the moment it exists (mkstemp creates it 0600)."""
     migrate_config()
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    tmp = CONFIG + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"apps": apps}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, CONFIG)
+    directory = os.path.dirname(CONFIG)
+    private_dir(directory)
+    fd, tmp = tempfile.mkstemp(prefix=".stayin-alive.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"apps": apps}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, CONFIG)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def state_dir():
@@ -354,15 +389,12 @@ def describe_window(win, entries=None):
     for e in entries:
         if e.get("Exec") and (e.get("StartupWMClass", "").lower() == low or e["file"].lower() == low):
             return e.get("Name") or cls, strip_field_codes(e["Exec"])
-    try:
-        with open(f"/proc/{int(win.get('pid'))}/cmdline", "rb") as f:
-            argv = [p.decode(errors="replace") for p in f.read().split(b"\0") if p]
-    except (OSError, TypeError, ValueError):
-        argv = []
+    # No desktop entry, so no reviewed way to start it again. The running process's command line is
+    # never recorded: its arguments can carry tokens or private paths, and a bare executable may not
+    # reopen this window (so it would be started again and again). The user adds it by hand.
     # Titles carry documents, paths and counts; the class names the app.
     short = cls.rsplit(".", 1)[-1] if re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+){2,}", cls) else cls
-    name = short[:1].upper() + short[1:]
-    return name, " ".join(shlex.quote(p) for p in argv)
+    return short[:1].upper() + short[1:], ""
 
 
 def make_id(name, apps):
@@ -374,7 +406,11 @@ def make_id(name, apps):
     return app_id
 
 
+KEEP_UNKNOWN = 3  # exit status of `keep` when there's no known way to start the app
+
+
 def cmd_keep():
+    """0: kept (or kept already). 1: no focused window. 3: no desktop entry, so add it by hand."""
     win = hj("activewindow") or {}
     cls = win.get("class", "")
     if not cls:
@@ -384,7 +420,9 @@ def cmd_keep():
         return 0
     name, launch_cmd = describe_window(win)
     if not launch_cmd:
-        return 1
+        print("No desktop entry says how to start this app, so it wasn't kept. Add it to "
+              f"{CONFIG} by hand (see the README).", file=sys.stderr)
+        return KEEP_UNKNOWN
     name = re.sub(r"[\x00-\x1f\x7f<>]", "", name)[:40] or cls[:40]
     apps.append({"id": make_id(name, apps), "name": name, "class": "^" + re.escape(cls) + "$",
                  "launch": launch_cmd})
@@ -560,6 +598,7 @@ def daemon():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     lock = open(os.path.join(state_dir(), "daemon.lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)  # one daemon; a replacement waits for the old one to go
+    tighten()
     events = Events()
     events.sock = connect_events()  # listen before launching, so their windows' arrival is heard
 

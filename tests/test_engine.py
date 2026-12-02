@@ -3,10 +3,14 @@ every path points into a temporary directory and hyprctl is replaced.
 
     python3 -m unittest discover -s tests
 """
+import contextlib
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -64,13 +68,36 @@ class EngineTest(unittest.TestCase):
         name, cmd = self.sa.describe_window({"class": "signal", "pid": 1})
         self.assertEqual((name, cmd), ("Signal", "signal-desktop --"))
 
-    def test_native_app_from_process(self):
+    def test_native_app_without_desktop_entry_has_no_launch(self):
         name, cmd = self.sa.describe_window({"class": "nothing-here", "pid": os.getpid(),
                                              "title": "(3) Inbox - me@example.com"}, entries=[])
-        self.assertEqual(name, "Nothing-here")
-        self.assertTrue(cmd)
+        self.assertEqual((name, cmd), ("Nothing-here", ""))
         name, _ = self.sa.describe_window({"class": "org.gnome.Nautilus", "pid": os.getpid()}, entries=[])
         self.assertEqual(name, "Nautilus")
+
+    def test_keep_never_records_process_arguments(self):
+        # A focused app with no desktop entry, whose process was started with a secret argument.
+        secret = "--token=hunter2-do-not-save"
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", secret])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.sa.hj = lambda *args: {"class": "secret-app", "pid": child.pid, "title": "Secret /home/me/private.pdf"}
+        self.sa.save_apps([{"id": "a", "name": "A", "class": "^a$", "launch": "a"}])
+        before = Path(self.sa.CONFIG).read_text()
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(self.sa.cmd_keep(), self.sa.KEEP_UNKNOWN)
+        self.assertIn("by hand", said.getvalue())
+        after = Path(self.sa.CONFIG).read_text()
+        self.assertEqual(before, after)
+        self.assertNotIn("hunter2", after)
+        self.assertNotIn(sys.executable, after)
+
+    def test_keep_records_desktop_entry_launch(self):
+        self.desktop("signal", "Name=Signal\nExec=signal-desktop -- %U\nStartupWMClass=signal\n")
+        self.sa.hj = lambda *args: {"class": "signal", "pid": os.getpid(), "title": "Signal"}
+        self.assertEqual(self.sa.cmd_keep(), 0)
+        self.assertEqual(self.sa.load_apps(), [
+            {"id": "signal", "name": "Signal", "class": "^signal$", "launch": "signal-desktop --"}])
 
     def test_ids_are_unique_and_safe(self):
         apps = [{"id": "slack"}, {"id": "slack-2"}]
@@ -105,6 +132,58 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(Path(self.sa.CONFIG).exists())
         old.write_text('{"apps": []}')  # a stray old file never overwrites the current list
         self.assertEqual([a["id"] for a in self.sa.load_apps()], ["ok"])
+
+    def test_list_is_owner_only_from_creation(self):
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        created = []
+        real_mkstemp = self.sa.tempfile.mkstemp
+
+        def watching_mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(os.stat(path).st_mode & 0o777)  # the mode it has before any data is written
+            return fd, path
+        self.sa.tempfile.mkstemp = watching_mkstemp
+        self.addCleanup(setattr, self.sa.tempfile, "mkstemp", real_mkstemp)
+
+        self.sa.save_apps([{"id": "a", "class": "^a$", "launch": "a"}])
+        directory = os.path.dirname(self.sa.CONFIG)
+        self.assertEqual(created, [0o600])
+        self.assertEqual(os.stat(self.sa.CONFIG).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)  # created by us: owner-only
+        self.assertEqual(os.listdir(directory), ["stayin-alive.json"])  # no temporary file left
+
+    def test_existing_list_is_tightened_and_directory_never_loosened(self):
+        directory = Path(self.sa.CONFIG).parent
+        directory.mkdir(parents=True)
+        os.chmod(directory, 0o750)
+        Path(self.sa.CONFIG).write_text('{"apps": []}')
+        os.chmod(self.sa.CONFIG, 0o644)
+        self.sa.tighten()
+        self.assertEqual(os.stat(self.sa.CONFIG).st_mode & 0o777, 0o600)
+        os.chmod(self.sa.CONFIG, 0o664)
+        self.sa.save_apps([])
+        self.assertEqual(os.stat(self.sa.CONFIG).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(directory).st_mode & 0o777, 0o750)
+
+    def test_migrated_list_is_owner_only(self):
+        old = Path(self.sa.LEGACY_CONFIG)
+        old.parent.mkdir(parents=True)
+        old.write_text('{"apps": []}')
+        os.chmod(old, 0o644)
+        self.sa.load_apps()
+        self.assertEqual(os.stat(self.sa.CONFIG).st_mode & 0o777, 0o600)
+
+    def test_failed_save_leaves_list_and_no_temporary_file(self):
+        self.sa.save_apps([{"id": "a", "class": "^a$", "launch": "a"}])
+        before = Path(self.sa.CONFIG).read_text()
+        real_dump = self.sa.json.dump
+        self.sa.json.dump = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+        self.addCleanup(setattr, self.sa.json, "dump", real_dump)
+        with self.assertRaises(OSError):
+            self.sa.save_apps([])
+        self.assertEqual(Path(self.sa.CONFIG).read_text(), before)
+        self.assertEqual(os.listdir(Path(self.sa.CONFIG).parent), ["stayin-alive.json"])
 
     def test_launching_flag_expires(self):
         self.sa.set_flag("launching", "x", value="hide")

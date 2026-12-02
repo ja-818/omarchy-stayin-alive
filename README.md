@@ -50,8 +50,12 @@ never edits your Hyprland config itself.
 
 From then on Super+W hides it. Web apps made with Omarchy's *Web Apps* (or
 `omarchy-launch-webapp`) are recognised from their window and started the same way, in the same
-browser profile. Native apps are started from their desktop entry, or from the command they were
-running.
+browser profile. Native apps are started from their desktop entry's `Exec` line.
+
+An app with no desktop entry can't be kept from the popup: it says so, and you add the app to
+[the list](#the-list) by hand with the command that starts it. Stayin' Alive never records the
+command line of a running process, because arguments can carry tokens, passwords, or private file
+paths.
 
 ## The list
 
@@ -98,7 +102,8 @@ sa=~/.config/omarchy/plugins/ja818.stayin-alive/bin/stayin-alive
 - There is no systemd unit and nothing to install: the daemon lives and dies with the shell. While
   the shell restarts (a few seconds), a kept app that dies is started again once it's back.
 - No network access, no root. No sudo or pkexec is required.
-- Files: the list at `~/.config/omarchy/stayin-alive.json`, and quit flags in
+- Files: the list at `~/.config/omarchy/stayin-alive.json`, written owner-only (`0600`; a list
+  an older version left readable by others is tightened), and quit flags in
   `$XDG_RUNTIME_DIR/stayin-alive/` (owner-only, cleared at logout).
 
 ## Requirements

@@ -21,6 +21,10 @@ BarWidget {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   property var apps: []
   property bool popupOpen: false
+  // Set when "Keep the app I was just using" found no desktop entry to start it from.
+  property bool keepUnknown: false
+
+  onPopupOpenChanged: if (!popupOpen) keepUnknown = false
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -62,6 +66,16 @@ BarWidget {
   }
 
   Timer { id: again; interval: 3000; onTriggered: watcher.running = true }
+
+  // `keep` exits 3 when the app has no desktop entry: the popup stays open and says so.
+  Process {
+    id: keeper
+    command: ["python3", root.tool, "keep"]
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode === 3) root.keepUnknown = true
+      else root.popupOpen = false
+    }
+  }
 
   BarIconButton {
     id: button
@@ -176,7 +190,21 @@ BarWidget {
         verticalPadding: 4
         fontSize: Style.font.bodySmall
         iconSize: Style.font.bodySmall
-        onClicked: { root.popupOpen = false; root.run(["keep"]) }
+        onClicked: {
+          root.keepUnknown = false
+          if (!keeper.running) keeper.running = true
+        }
+      }
+
+      Text {
+        visible: root.keepUnknown
+        textFormat: Text.PlainText
+        text: strings.t("keep.unknown")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+        width: parent.width
       }
     }
   }

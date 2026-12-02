@@ -8,5 +8,6 @@
   "quit": "Quit",
   "start": "Start",
   "forget": "Stop keeping %1",
-  "keep": "Keep the app I was just using"
+  "keep": "Keep the app I was just using",
+  "keep.unknown": "No desktop entry says how to start that app again, so it wasn't kept. Add it by hand to ~/.config/omarchy/stayin-alive.json (the README shows how)."
 }

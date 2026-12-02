@@ -8,5 +8,6 @@
   "quit": "Salir",
   "start": "Iniciar",
   "forget": "Dejar de mantener %1",
-  "keep": "Mantener la app que estaba usando"
+  "keep": "Mantener la app que estaba usando",
+  "keep.unknown": "Ninguna entrada de escritorio dice cómo volver a abrir esa app, así que no se mantuvo. Agrégala a mano en ~/.config/omarchy/stayin-alive.json (el README explica cómo)."
 }
